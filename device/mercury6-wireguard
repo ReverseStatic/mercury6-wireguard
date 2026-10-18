@@ -1,0 +1,261 @@
+#!/bin/sh
+# Runs on the device from /config/wireguard.
+# Usage: mercury6-wireguard {boot|start|stop|status|hook|confine|unconfine|unhook}
+set -u
+
+DIR=/config/wireguard
+LOG=/tmp/mercury6-wireguard.log
+SSH_PID=/tmp/mercury6-wireguard-ssh.pid
+SUPERVISOR_PID=/tmp/mercury6-wireguard-supervisor.pid
+IP="$DIR/ip"
+WG="$DIR/wg"
+
+INTERFACE=wg0
+SSH_COMMAND=
+SSH_PORT=22
+RECOVERY_SECONDS=300
+CHECK_SECONDS=30
+CONFINE_LAUNCHER=
+CONFINE_EXECUTABLES=
+[ -r "$DIR/settings" ] && . "$DIR/settings"
+CONF="$DIR/$INTERFACE.conf"
+
+log() {
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >>"$LOG"
+}
+
+# Prints a wg-quick key from the [Interface] section, e.g. Address or MTU.
+interface_value() {
+  awk -v key="$1" '
+    /^[ \t]*\[/ { section = $0; gsub(/[ \t]/, "", section); next }
+    section == "[Interface]" && index($0, "=") {
+      name = substr($0, 1, index($0, "=") - 1); gsub(/[ \t]/, "", name)
+      if (tolower(name) == tolower(key)) {
+        value = substr($0, index($0, "=") + 1); gsub(/^[ \t]+|[ \t]+$/, "", value)
+        print value; exit
+      }
+    }' "$CONF"
+}
+
+peer_allowed_ips() {
+  awk '
+    /^[ \t]*\[/ { section = $0; gsub(/[ \t]/, "", section); next }
+    section == "[Peer]" && index($0, "=") {
+      name = substr($0, 1, index($0, "=") - 1); gsub(/[ \t]/, "", name)
+      if (tolower(name) == "allowedips") {
+        value = substr($0, index($0, "=") + 1); gsub(/[ \t]/, "", value); gsub(/,/, " ", value)
+        print value
+      }
+    }' "$CONF"
+}
+
+# wg setconf accepts only wg(8) keys; drop the wg-quick ones this script handles.
+setconf_file() {
+  awk '
+    index($0, "=") {
+      name = substr($0, 1, index($0, "=") - 1); gsub(/[ \t]/, "", name); name = tolower(name)
+      if (name == "address" || name == "mtu") next
+    }
+    { print }' "$CONF"
+}
+
+start() {
+  [ -r "$CONF" ] || { log "missing $CONF"; return 1; }
+  grep -q '^wireguard ' /proc/modules || insmod "$DIR/wireguard.ko" || { log "insmod failed"; return 1; }
+  "$IP" link del dev "$INTERFACE" 2>/dev/null
+  "$IP" link add dev "$INTERFACE" type wireguard || { log "cannot create $INTERFACE"; return 1; }
+
+  stripped="/tmp/mercury6-wireguard.$$.conf"
+  (umask 077 && setconf_file >"$stripped")
+  "$WG" setconf "$INTERFACE" "$stripped"
+  status=$?
+  rm -f "$stripped"
+  [ "$status" -eq 0 ] || { log "wg setconf failed"; return 1; }
+
+  for address in $(interface_value Address | tr ',' ' '); do
+    "$IP" address add "$address" dev "$INTERFACE" || { log "cannot add $address"; return 1; }
+  done
+  mtu=$(interface_value MTU)
+  "$IP" link set dev "$INTERFACE" mtu "${mtu:-1420}" up || { log "cannot bring $INTERFACE up"; return 1; }
+  for cidr in $(peer_allowed_ips); do
+    case "$cidr" in
+      0.0.0.0/0|::/0|*:*) log "skipping route for $cidr" ;;
+      *) "$IP" route replace "$cidr" dev "$INTERFACE" ;;
+    esac
+  done
+  log "$INTERFACE up"
+}
+
+stop() {
+  stop_supervisor
+  stop_ssh
+  "$IP" link del dev "$INTERFACE" 2>/dev/null
+  log "$INTERFACE down"
+}
+
+stop_ssh() {
+  if [ -f "$SSH_PID" ]; then
+    kill "$(cat "$SSH_PID")" 2>/dev/null
+    rm -f "$SSH_PID"
+  fi
+}
+
+start_ssh() {
+  listen="$1"
+  [ -n "$SSH_COMMAND" ] || return 0
+  stop_ssh
+  sleep 1
+  eval "$SSH_COMMAND -P $SSH_PID -p $listen:$SSH_PORT" && log "ssh listening on $listen:$SSH_PORT"
+}
+
+stop_supervisor() {
+  if [ -f "$SUPERVISOR_PID" ]; then
+    kill "$(cat "$SUPERVISOR_PID")" 2>/dev/null
+    rm -f "$SUPERVISOR_PID"
+  fi
+}
+
+# Keeps SSH on the tunnel address while handshakes are recent and moves it to
+# every interface after RECOVERY_SECONDS without one, at boot or later, so a
+# lost peer or a changed network cannot lock the device out. SSH returns to
+# the tunnel address after the next handshake.
+supervise_ssh() {
+  tunnel="$1"
+  listening="$2"
+  since=$(date +%s)
+  while sleep "$CHECK_SECONDS"; do
+    now=$(date +%s)
+    latest=$("$WG" show "$INTERFACE" latest-handshakes 2>/dev/null | awk '$2 > latest { latest = $2 } END { print latest + 0 }')
+    [ "$latest" -gt "$since" ] && since=$latest
+    # A clock that moved backwards restarts the grace period.
+    [ "$since" -gt "$now" ] && since=$now
+    if [ $((now - since)) -le "$RECOVERY_SECONDS" ]; then
+      wanted="$tunnel"
+    else
+      wanted=0.0.0.0
+    fi
+    [ "$wanted" = "$listening" ] && continue
+    if [ "$wanted" = 0.0.0.0 ]; then
+      log "no handshake for ${RECOVERY_SECONDS}s; recovery SSH on all interfaces"
+    else
+      log "handshake restored; SSH back on the tunnel"
+    fi
+    if start_ssh "$wanted"; then listening="$wanted"; else listening=; fi
+  done
+}
+
+boot() {
+  stop_supervisor
+  if ! start; then
+    start_ssh 0.0.0.0
+    return 1
+  fi
+  [ -n "$SSH_COMMAND" ] || return 0
+  address=$(interface_value Address | tr ',' ' ' | awk '{ print $1 }')
+  tunnel="${address%/*}"
+  listening=
+  start_ssh "$tunnel" && listening="$tunnel"
+  supervise_ssh "$tunnel" "$listening" </dev/null >/dev/null 2>&1 &
+  echo $! >"$SUPERVISOR_PID"
+}
+
+HOOK='[ -x /config/wireguard/mercury6-wireguard ] && /config/wireguard/mercury6-wireguard boot'
+CONFINE_BEGIN='# mercury6-wireguard confine: begin'
+CONFINE_END='# mercury6-wireguard confine: end'
+
+# Runs boot from rcS before the first line that mentions an SSH server, or at
+# the end of rcS.
+hook() {
+  grep -qxF "$HOOK" /etc/init.d/rcS && return 0
+  mkdir -p "$DIR/backup"
+  [ -f "$DIR/backup/rcS" ] || cp -p /etc/init.d/rcS "$DIR/backup/rcS"
+  awk -v hook="$HOOK" '
+    !done && /ssh|dropbear/ { print hook; done = 1 }
+    { print }
+    END { if (!done) print hook }' /etc/init.d/rcS >/tmp/rcS.mercury6-wireguard &&
+    cp /tmp/rcS.mercury6-wireguard /etc/init.d/rcS && chmod 755 /etc/init.d/rcS && sync
+}
+
+# Rewrites a file through awk, remounting its filesystem read-write if needed.
+rewrite_file() {
+  file="$1"
+  shift
+  mount_info=$(awk -v file="$file" '
+    ($2 == "/" || index(file, $2 "/") == 1) && length($2) > length(best) { best = $2; options = $4 }
+    END { print best " " options }' /proc/mounts)
+  mount_point=${mount_info%% *}
+  read_only=false
+  case ",${mount_info#* }," in
+    *,ro,*) read_only=true; mount "$mount_point" -o rw,remount || return 1 ;;
+  esac
+  awk "$@" "$file" >"$file.mercury6-wireguard" &&
+    chmod 755 "$file.mercury6-wireguard" &&
+    mv -f "$file.mercury6-wireguard" "$file"
+  status=$?
+  sync
+  [ "$read_only" = true ] && mount "$mount_point" -o ro,remount
+  return "$status"
+}
+
+# Exports LD_PRELOAD and CONFINE_EXECUTABLES at the top of the script that
+# starts the vendor application, so everything it starts inherits them; the
+# shim only acts inside the listed executables.
+confine() {
+  [ -n "$CONFINE_LAUNCHER" ] && [ -n "$CONFINE_EXECUTABLES" ] || {
+    echo "set CONFINE_LAUNCHER and CONFINE_EXECUTABLES in $DIR/settings" >&2
+    return 1
+  }
+  case "$CONFINE_EXECUTABLES" in
+    *[!A-Za-z0-9_./:-]*) echo "invalid CONFINE_EXECUTABLES" >&2; return 1 ;;
+  esac
+  [ -f "$CONFINE_LAUNCHER" ] || { echo "missing $CONFINE_LAUNCHER" >&2; return 1; }
+  grep -qxF "$CONFINE_BEGIN" "$CONFINE_LAUNCHER" && return 0
+  LD_PRELOAD="$DIR/libconfine.so" /bin/true || return 1
+  mkdir -p "$DIR/backup"
+  [ -f "$DIR/backup/launcher" ] || cp -p "$CONFINE_LAUNCHER" "$DIR/backup/launcher"
+  executables="export CONFINE_EXECUTABLES=\"$CONFINE_EXECUTABLES\""
+  preload="[ -r $DIR/libconfine.so ] && export LD_PRELOAD=\"$DIR/libconfine.so\${LD_PRELOAD:+ \$LD_PRELOAD}\""
+  rewrite_file "$CONFINE_LAUNCHER" -v begin="$CONFINE_BEGIN" -v end="$CONFINE_END" \
+    -v executables="$executables" -v preload="$preload" '
+    function block() { print begin; print executables; print preload; print end }
+    NR == 1 && /^#!/ { print; block(); next }
+    NR == 1 { block() }
+    { print }'
+}
+
+unconfine() {
+  [ -n "$CONFINE_LAUNCHER" ] && [ -f "$CONFINE_LAUNCHER" ] || return 0
+  grep -qxF "$CONFINE_BEGIN" "$CONFINE_LAUNCHER" || return 0
+  rewrite_file "$CONFINE_LAUNCHER" -v begin="$CONFINE_BEGIN" -v end="$CONFINE_END" '
+    $0 == begin { skip = 1; next }
+    $0 == end { skip = 0; next }
+    !skip { print }'
+}
+
+unhook() {
+  stop
+  grep -vxF "$HOOK" /etc/init.d/rcS >/tmp/rcS.mercury6-wireguard &&
+    cp /tmp/rcS.mercury6-wireguard /etc/init.d/rcS && chmod 755 /etc/init.d/rcS
+  unconfine
+  sync
+}
+
+status() {
+  grep '^wireguard ' /proc/modules || echo "wireguard.ko not loaded"
+  "$WG" show "$INTERFACE"
+  "$IP" address show dev "$INTERFACE" 2>/dev/null
+  netstat -lnt 2>/dev/null | grep ":$SSH_PORT "
+  [ -f "$LOG" ] && tail -n 5 "$LOG"
+}
+
+case "${1:-}" in
+  boot) boot ;;
+  start) start ;;
+  stop) stop ;;
+  status) status ;;
+  hook) hook ;;
+  confine) confine ;;
+  unconfine) unconfine ;;
+  unhook) unhook ;;
+  *) echo "usage: $0 {boot|start|stop|status|hook|confine|unconfine|unhook}" >&2; exit 2 ;;
+esac

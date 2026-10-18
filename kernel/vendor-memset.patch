@@ -1,0 +1,42 @@
+--- a/arch/arm/include/asm/string.h
++++ b/arch/arm/include/asm/string.h
+@@ -24,18 +24,5 @@
+ #define __HAVE_ARCH_MEMSET
+ extern void * memset(void *, int, __kernel_size_t);
+ 
+-extern void __memzero(void *ptr, __kernel_size_t n);
+-
+-#define memset(p,v,n)							\
+-	({								\
+-	 	void *__p = (p); size_t __n = n;			\
+-		if ((__n) != 0) {					\
+-			if (__builtin_constant_p((v)) && (v) == 0)	\
+-				__memzero((__p),(__n));			\
+-			else						\
+-				memset((__p),(v),(__n));		\
+-		}							\
+-		(__p);							\
+-	})
+ 
+ #endif
+--- a/arch/arm/kernel/armksyms.c
++++ b/arch/arm/kernel/armksyms.c
+@@ -90,7 +90,6 @@
+ EXPORT_SYMBOL(memcpy);
+ EXPORT_SYMBOL(memmove);
+ EXPORT_SYMBOL(memchr);
+-EXPORT_SYMBOL(__memzero);
+ 
+ EXPORT_SYMBOL(mmioset);
+ EXPORT_SYMBOL(mmiocpy);
+--- a/arch/arm/lib/Makefile
++++ b/arch/arm/lib/Makefile
+@@ -7,7 +7,7 @@
+ lib-y		:= backtrace.o changebit.o csumipv6.o csumpartial.o   \
+ 		   csumpartialcopy.o csumpartialcopyuser.o clearbit.o \
+ 		   delay.o delay-loop.o findbit.o memchr.o memcpy.o   \
+-		   memmove.o memset.o memzero.o setbit.o              \
++		   memmove.o memset.o setbit.o              \
+ 		   strchr.o strrchr.o                                 \
+ 		   testchangebit.o testclearbit.o testsetbit.o        \
+ 		   ashldi3.o ashrdi3.o lshrdi3.o muldi3.o             \

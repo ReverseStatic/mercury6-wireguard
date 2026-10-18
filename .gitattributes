@@ -1,0 +1,3 @@
+*.patch -whitespace
+prebuilt/* binary
+prebuilt/SHA256SUMS text diff
